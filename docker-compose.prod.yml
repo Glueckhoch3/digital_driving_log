@@ -29,13 +29,18 @@ services:
         required: false
     environment:
       PORT: 8080
-      SPRING_PROFILES_ACTIVE: dev
+      # Must be set explicitly: application.properties falls back to `dev` when unset.
+      # There is no application-prod.properties, so `prod` runs on the base config only.
+      SPRING_PROFILES_ACTIVE: prod
       # Inside the compose network the DB is reachable as `postgres`, never localhost,
       # so this overrides whatever backend/.env says.
       DATABASE_URL: jdbc:postgresql://postgres:5432/digidrivelog
       POSTGRES_USER: digidrivelog
       POSTGRES_PASSWORD: digidrivelog
-      JPA_HIBERNATE_DDL_AUTO: update
+      # Production never changes the schema implicitly (ADR-012). Until Flyway lands, start once
+      # with JPA_HIBERNATE_DDL_AUTO=update on an empty database or after a release that changes
+      # the schema; see README "Deployment with Published DockerHub Images".
+      JPA_HIBERNATE_DDL_AUTO: ${JPA_HIBERNATE_DDL_AUTO:-validate}
     ports:
       - '8080:8080'
 

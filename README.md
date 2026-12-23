@@ -220,6 +220,16 @@ DOCKERHUB_USER=<dockerhub-namespace> TAG=<released-version> docker compose -f do
 
 - `DOCKERHUB_USER` is the DockerHub namespace the images were pushed to.
 - `TAG` must be a version that was actually released (e.g. `1.2.3`) - the workflow does not publish a `latest` tag.
+- The backend runs with the `prod` profile and `ddl-auto=validate` (ADR-012): it never changes the database
+  schema on its own and refuses to start if the schema does not match. Until Flyway migrations are added,
+  create or update the schema with a one-off start using `update`, then restart normally:
+
+  ```bash
+  # first start on an empty database, or after upgrading to a release that changes the schema
+  JPA_HIBERNATE_DDL_AUTO=update DOCKERHUB_USER=<dockerhub-namespace> TAG=<released-version> docker compose -f docker-compose.prod.yml up -d
+  # once the backend is healthy, restart with the default (validate)
+  DOCKERHUB_USER=<dockerhub-namespace> TAG=<released-version> docker compose -f docker-compose.prod.yml up -d
+  ```
 
 ### First-Run Data Flow
 - Create at least one user first in **User management** (`/manage/users`).
