@@ -270,7 +270,7 @@ Requirements for whichever proxy you use:
 - Upstream: `http://ddl-frontend:8080` (plain HTTP; TLS terminates at the proxy).
 - Request body limit at least **10 MB** (backend limit for CSV imports; the frontend nginx allows 25 MB).
 - Read timeout ≥ 300 s for large CSV imports.
-- Add authentication (the app has none).
+- Add authentication (the app has none), unless the app is only reachable inside a trusted LAN (section 6c).
 
 ### 6a. Caddy from scratch [skip if a reverse proxy is present]
 
@@ -368,11 +368,147 @@ IP) and add `tls internal` inside the site block; browsers will show a warning f
 
   `traefik.docker.network=proxy` is required because the container is on two networks.
 
+### 6c. Traefik from scratch, LAN only (HTTP, no authentication) [skip if a reverse proxy is present]
+
+For a home network where the app is only reachable inside the LAN (for example a VM on a
+Proxmox host) and a local DNS server (Pi-hole, router) resolves the hostname. There is no TLS and
+no login: **anyone on the network can read and change all data.** Never forward port 80 from the
+router to this server.
+
+In the examples below, `ddl.example.com` is the hostname and `192.168.1.50` is the server's LAN IP.
+Replace both with your own values.
+
+```bash
+sudo mkdir -p /opt/proxy && sudo chown "$USER": /opt/proxy && cd /opt/proxy
+```
+
+`/opt/proxy/docker-compose.yml`:
+
+```yaml
+name: proxy
+
+services:
+  traefik:
+    image: traefik:v3.6 # v3.6 or newer: older releases cannot talk to Docker Engine 29+
+    container_name: traefik
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false # only containers with traefik.enable=true
+      - --providers.docker.network=proxy
+      - --entrypoints.web.address=:80
+      # Traefik v3 stops reading a request after 60 s by default; large CSV imports need longer
+      - --entrypoints.web.transport.respondingTimeouts.readTimeout=300s
+      - --entrypoints.web.transport.respondingTimeouts.writeTimeout=300s
+      - --log.level=INFO
+    ports:
+      - '80:80'
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - proxy
+
+networks:
+  proxy:
+    external: true
+```
+
+The Traefik dashboard is deliberately not enabled: without authentication it would be open to
+the whole LAN. Traefik sets no request body limit by default, so CSV uploads are not capped here.
+
+Add these labels to the `frontend` service in `/opt/digital-driving-log/docker-compose.yml`
+(same indentation as `networks:`):
+
+```yaml
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.ddl.rule=Host(`ddl.example.com`)
+      - traefik.http.routers.ddl.entrypoints=web
+      - traefik.http.services.ddl.loadbalancer.server.port=8080
+```
+
+In `/opt/digital-driving-log/.env`, use the `http://` URL:
+
+```dotenv
+ALLOWED_ORIGINS=http://ddl.example.com
+```
+
+Start both stacks and test on the server (no DNS involved yet):
+
+```bash
+cd /opt/proxy && docker compose up -d
+docker compose logs traefik                       # no errors from the docker provider
+cd /opt/digital-driving-log && docker compose up -d   # recreates frontend with the labels
+
+curl -s  -H 'Host: ddl.example.com' http://127.0.0.1/ | head -c 200   # index.html
+curl -si -H 'Host: ddl.example.com' http://127.0.0.1/ddl/api/vehicles  # HTTP/1.1 200 OK
+```
+
+Open the app at **`http://`**`ddl.example.com`. Browsers that try `https://` first find nothing on port 443.
+
+#### Local DNS with Pi-hole
+
+The hostname must resolve to the server's LAN IP for every client. With Pi-hole v6:
+
+- **Hostname under a domain nobody else uses** (`ddl.home.arpa`, `ddl.lan`): a normal entry under
+  *Settings → Local DNS Records* is enough.
+- **Hostname under a public domain you or someone else hosts** (`ddl.example.com`): do **not** use
+  a Local DNS Record. It only answers IPv4 (A) queries. The IPv6 (AAAA) query is forwarded to the
+  internet, returns the public web host's address, and browsers that prefer IPv6 open that site
+  instead (typically a styled "Not Found" page from the hosting provider). Instead, make Pi-hole
+  answer the name itself and never forward it:
+
+  ```
+  address=/ddl.example.com/192.168.1.50
+  ```
+
+  This setting (`misc.dnsmasq_lines`) cannot be changed in the web UI. Set it in one of these ways:
+
+  ```bash
+  # Pi-hole installed directly (VM, Proxmox CT, Raspberry Pi), as root inside it:
+  pihole-FTL --config misc.dnsmasq_lines '["address=/ddl.example.com/192.168.1.50"]'
+  systemctl restart pihole-FTL
+
+  # Pi-hole in a Proxmox CT, from the Proxmox host shell (CTID from `pct list`):
+  pct exec <CTID> -- pihole-FTL --config misc.dnsmasq_lines '["address=/ddl.example.com/192.168.1.50"]'
+  pct exec <CTID> -- systemctl restart pihole-FTL
+  ```
+
+  ```yaml
+  # Pi-hole in Docker: environment variable (several lines separated by ";"), then recreate the container
+  environment:
+    FTLCONF_misc_dnsmasq_lines: 'address=/ddl.example.com/192.168.1.50'
+  ```
+
+  Pi-hole v5: put the line in `/etc/dnsmasq.d/99-ddl.conf` and run `pihole restartdns`.
+
+Check from a client:
+
+```bash
+nslookup ddl.example.com                 # only 192.168.1.50, no "canonical name = …" of the public host
+nslookup -type=AAAA ddl.example.com      # no address
+```
+
+Clients must actually ask Pi-hole. If a device does not show up in Pi-hole's *Query Log*, it is
+bypassing it. Common causes:
+
+- The router hands out itself (or a second server) as DNS server. On a FRITZ!Box:
+  *Heimnetz → Netzwerk → Netzwerkeinstellungen → IPv4-Einstellungen → Lokaler DNS-Server* = Pi-hole IP,
+  and under *IPv6-Einstellungen* either announce Pi-hole as DNSv6 server or switch off announcing
+  the router's DNS server via Router Advertisement.
+- The router's DNS rebind protection blocks public names that resolve to private IPs. On a
+  FRITZ!Box, add the hostname as an exception under *DNS-Rebind-Schutz*.
+- Android *Private DNS*, iCloud *Private Relay*, a browser's *Secure DNS* (DNS over HTTPS) or a VPN app.
+- Cached old answers: flush the client's DNS cache (`ipconfig /flushdns`, `resolvectl flush-caches`)
+  or reconnect the phone to Wi-Fi.
+
 ---
 
 ## 7. First use
 
-Open `https://ddl.example.com`, log in with the reverse-proxy credentials, then:
+Open `https://ddl.example.com` and log in with the reverse-proxy credentials (LAN setup from
+section 6c: `http://ddl.example.com`, no login), then:
 
 1. Create at least one user under **User management** (`/manage/users`).
 2. Create cars under **Car management** (`/manage/cars`).
@@ -461,6 +597,9 @@ docker compose logs --tail=200 frontend
 | Backend log: `password authentication failed` | `.env` password differs from the one stored in the volume (it is only set on first init). Reset it as above. |
 | App loads, but every list shows an error / 502 on `/ddl/api/…` | Frontend cannot reach `backend`: both must be on `ddl-internal` and the service must be named `backend`. |
 | Reverse proxy returns 502 | Proxy and `ddl-frontend` not on the same `proxy` network, or wrong upstream port (must be `8080`). |
+| Plain-text `404 page not found` | Traefik has no router for the requested hostname: check the `frontend` labels, recreate it with `docker compose up -d`, and open the hostname, not the IP. |
+| Traefik log: `client version 1.24 is too old` | Traefik image older than the Docker Engine supports; use `traefik:v3.6` or newer. |
+| Styled "Not Found" page from another web host | DNS returns the public server for the hostname, often only for IPv6: see "Local DNS with Pi-hole" in section 6c. |
 | CSV import fails with 413 | Raise the body limit in the reverse proxy (≥ 10 MB). |
 | `docker compose` complains `set TAG …` / `set DOCKERHUB_USER …` | Missing value in `.env`; `TAG` must be an existing release, there is no `latest`. |
 
@@ -472,7 +611,8 @@ docker compose logs --tail=200 frontend
 |---|---|---|
 | `CHANGE_ME_dockerhub_namespace` | `.env` → `DOCKERHUB_USER` | Namespace the release workflow pushes to |
 | `CHANGE_ME_strong_db_password` | `.env` → `POSTGRES_PASSWORD` (and `CREATE USER` if using a shared DB) | Generate with `openssl rand`; letters/digits only |
-| `ddl.example.com` | `.env` → `ALLOWED_ORIGINS`, Caddyfile / proxy host / Traefik rule | Your domain |
+| `ddl.example.com` | `.env` → `ALLOWED_ORIGINS`, Caddyfile / proxy host / Traefik rule, Pi-hole `address=` line | Your domain |
+| `192.168.1.50` | Pi-hole `address=` line (section 6c) | LAN IP of the server |
 | `CHANGE_ME_admin@example.com` | Caddyfile global options | Let's Encrypt contact |
 | `CHANGE_ME_username`, `CHANGE_ME_web_login_password` | Reverse-proxy basic auth | Store only the hash in config files |
 | `CHANGE_ME_resolver` | Traefik labels | Name of your Traefik certificate resolver |
